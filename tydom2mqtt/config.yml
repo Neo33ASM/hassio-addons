@@ -1,9 +1,9 @@
 ---
 
 ########## GENERAL SETTINGS ######################################################################################################
-name: tydom2mqtt PR323
-version: 3.6.0-pr323
-slug: tydom2mqtt_pr323
+name: tydom2mqtt fixed
+version: 3.6.0-fixed
+slug: tydom2mqtt_fixed
 description: Deltadore Tydom to MQTT Bridge
 arch:
   - armhf
