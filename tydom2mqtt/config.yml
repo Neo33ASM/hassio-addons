@@ -1,10 +1,9 @@
 ---
 
 ########## GENERAL SETTINGS ######################################################################################################
-name: tydom2mqtt
-image: ghcr.io/tydom2mqtt/tydom2mqtt
-version: 3.6.0
-slug: tydom2mqtt
+name: tydom2mqtt PR323
+version: 3.6.0-pr323
+slug: tydom2mqtt_pr323
 description: Deltadore Tydom to MQTT Bridge
 arch:
   - armhf
@@ -49,6 +48,6 @@ schema:
   MQTT_PORT: port?
   MQTT_SSL: bool?
   THERMOSTAT_COOL_MODE_TEMP_DEFAULT: int?
-  THERMOSTAT_HEAT_MODE_TEMP_DEFAULT: int?  
+  THERMOSTAT_HEAT_MODE_TEMP_DEFAULT: int?
   DELTADORE_LOGIN: str?
   DELTADORE_PASSWORD: password?
