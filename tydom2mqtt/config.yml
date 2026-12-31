@@ -2,7 +2,7 @@
 
 ########## GENERAL SETTINGS ######################################################################################################
 name: tydom2mqtt fixed
-version: 3.6.0-fixed
+version: 3.6.0-fixed2
 slug: tydom2mqtt_fixed
 description: Deltadore Tydom to MQTT Bridge
 arch:
