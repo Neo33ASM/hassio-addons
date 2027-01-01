@@ -1,175 +1,8 @@
-diff --git a/tydom/TydomClient.py b/tydom/TydomClient.py
---- a/tydom/TydomClient.py
-+++ b/tydom/TydomClient.py
-@@ -85,3 +85,11 @@
-         # Application level keep-alive, set per connection mode below.
-         self.keepalive_interval = None
-         self.keepalive_task = None
-+
-+        # Set when the websocket is up, cleared on disconnect. A sender
-+        # whose send failed waits on it while listen_tydom() reconnects
-+        # (it owns the reconnect loop), then retries the command once.
-+        self._connected_event = asyncio.Event()
-+        # Serialise raw sends so frames from concurrent tasks cannot
-+        # interleave on the same websocket.
-+        self._send_lock = asyncio.Lock()
-@@ -221,6 +221,8 @@
-             logger.info("Connected to tydom")
-             self.health_state.update_tydom_status(True)
-+            self._connected_event.set()
-             self.start_keepalive()
-             return self.connection
-         except Exception as e:
-             logger.error("Exception when trying to connect with websocket (%s)", e)
-+            self._connected_event.clear()
-@@ -240,7 +240,15 @@
-     async def disconnect(self):
-         self.stop_keepalive()
-+        self._connected_event.clear()
-+        # Swap the connection out first: a concurrent disconnect() must
-+        # not close a fresh connection, and senders must not write to a
-+        # closing one.
-+        connection, self.connection = self.connection, None
--        if self.connection is not None:
-+        if connection is not None:
-             logger.info("Disconnecting")
--            await self.connection.close()
-+            try:
-+                await connection.close()
-+            except Exception as e:
-+                logger.debug("Error while closing Tydom connection (%s)", e)
-             self.health_state.update_tydom_status(False)
-             logger.info("Disconnected")
-@@ -321,4 +321,7 @@
-     def stop_keepalive(self):
-         if self.keepalive_task is not None:
--            self.keepalive_task.cancel()
-+            # Never cancel the running task from inside itself (the
-+            # keepalive task calls disconnect() when its ping fails).
-+            if self.keepalive_task is not asyncio.current_task():
-+                self.keepalive_task.cancel()
-             self.keepalive_task = None
-@@ -326,12 +326,21 @@
-     async def keepalive_loop(self):
-         """Send an application ping often enough to hold the session open."""
-         while True:
-             await asyncio.sleep(self.keepalive_interval)
-+            if self.keepalive_task is not asyncio.current_task():
-+                # Superseded by a fresh keep-alive (reconnect) or stopped.
-+                return
-             if self.connection is None:
-                 return
-             try:
-                 await self.ping()
-             except Exception as e:
--                # listen_tydom() sees the closed connection and reconnects.
--                logger.debug("Keep-alive ping failed (%s)", e)
-+                # The ping is the only liveness probe: if it fails, the
-+                # websocket is dead even though listen_tydom() is still
-+                # blocked in recv(). Log it loudly (debug hid six hours
-+                # of failures) and close the connection so listen_tydom()
-+                # sees the closure and reconnects; the next connect()
-+                # starts a fresh keep-alive loop.
-+                logger.error("Keep-alive ping failed (%s); reconnecting", e)
-+                await self.disconnect()
-                 return
-@@ -342,5 +342,47 @@
-     def add_poll_device_url(self, url):
-         self.poll_device_urls.append(url)
-+
-+    async def _send_once(self, a_bytes):
-+        """One raw send on the current websocket (raises on failure)."""
-+        connection = self.connection
-+        if connection is None:
-+            raise ConnectionError("no connection to Tydom")
-+        async with self._send_lock:
-+            await connection.send(a_bytes)
-+
-+    async def _send_bytes(self, a_bytes, description="message", reconnect_timeout=30):
-+        """Send bytes, reconnecting once if the websocket is dead.
-+
-+        On a send failure the connection is closed, which wakes
-+        listen_tydom() (it owns the reconnect loop) so it reconnects;
-+        the send is then retried once on the fresh connection. If the
-+        retry fails, or no reconnect happens within reconnect_timeout,
-+        the error is raised again so the failure stays visible instead
-+        of being lost in a fire-and-forget task.
-+        """
-+        try:
-+            await self._send_once(a_bytes)
-+            return
-+        except (websockets.ConnectionClosed, EOFError, OSError) as e:
-+            logger.error("Send to Tydom failed (%s); reconnecting", e)
-+        try:
-+            await self.disconnect()
-+        except Exception as e:
-+            logger.debug("Disconnect after failed send (%s)", e)
-+        try:
-+            await asyncio.wait_for(
-+                self._connected_event.wait(), timeout=reconnect_timeout
-+            )
-+        except asyncio.TimeoutError:
-+            logger.error(
-+                "Timed out waiting for Tydom reconnect; %s lost", description
-+            )
-+            raise ConnectionError("Tydom reconnect timed out")
-+        try:
-+            await self._send_once(a_bytes)
-+        except (websockets.ConnectionClosed, EOFError, OSError) as e:
-+            logger.error("Send to Tydom failed again after reconnect (%s)", e)
-+            raise
- 
-     # Send Generic  message
-     async def send_message(self, method, msg):
-@@ -360,8 +360,4 @@
- 
-         if self.connection is not None:
--            await self.connection.send(a_bytes)
--        else:
--            logger.warning(
--                "Cannot send message to Tydom because no connection has been established yet"
--            )
-+        await self._send_bytes(a_bytes, description=method)
- 
-@@ -383,3 +383,3 @@
-         logger.debug("Sending message to tydom (%s %s)", "PUT devices data", body)
--        await self.connection.send(a_bytes)
-+        await self._send_bytes(a_bytes, description="PUT devices data")
-         return 0
-@@ -401,3 +401,3 @@
-         logger.debug("Sending message to tydom (%s %s)", "PUT areas data", body)
--        await self.connection.send(a_bytes)
-+        await self._send_bytes(a_bytes, description="PUT areas data")
-         return 0
-@@ -423,3 +423,3 @@
-         logger.debug("Sending message to tydom (%s %s)", "PUT home hvac data", body)
--        await self.connection.send(a_bytes)
-+        await self._send_bytes(a_bytes, description="PUT home hvac data")
-         return 0
-@@ -481,6 +481,6 @@
-             logger.debug("Sending message to tydom (%s %s) PUT cdata", body)
- 
-             try:
--                await self.connection.send(a_bytes)
-+                await self._send_bytes(a_bytes, description="PUT alarm cdata")
-                 return 0
-             except BaseException:
-@@ -576,4 +576,4 @@
-         a_bytes = bytes(str_request, "ascii")
--        await self.connection.send(a_bytes)
-+        await self._send_bytes(a_bytes, description="GET device data")
- 
-     async def get_area_data(self, id):
-@@ -585,4 +585,4 @@
-         a_bytes = bytes(str_request, "ascii")
--        await self.connection.send(a_bytes)
-+        await self._send_bytes(a_bytes, description="GET area data")
- 
-     async def get_poll_device_data(self, url):
 diff --git a/main.py b/main.py
+index 293ae3e..ae84ed0 100644
 --- a/main.py
 +++ b/main.py
-@@ -85,10 +85,19 @@
+@@ -85,6 +85,10 @@ async def listen_tydom():
                  except Exception as e:
                      logger.warning("Unable to handle message: %s", e)
                      await tydom_client.disconnect()
@@ -180,7 +13,7 @@ diff --git a/main.py b/main.py
  
          except socket.gaierror as e:
              logger.error("Socket error (%s)", e)
-             sys.exit(1)
+@@ -92,6 +96,11 @@ async def listen_tydom():
          except ConnectionRefusedError as e:
              logger.error("Connection refused (%s)", e)
              sys.exit(1)
@@ -189,7 +22,10 @@ diff --git a/main.py b/main.py
 +            # listener: log, wait a bit, and reconnect.
 +            logger.error("listen_tydom error (%s); reconnecting", e)
 +            await asyncio.sleep(5)
-@@ -104,4 +104,7 @@
+ 
+ 
+ async def poll_device_tydom():
+@@ -104,7 +113,10 @@ async def poll_device_tydom():
              health_state.update_task_heartbeat("poll_device_tydom")
          except Exception as e:
              logger.warning("poll_device_tydom error : %s", e)
@@ -198,17 +34,19 @@ diff --git a/main.py b/main.py
 +            # websocket while it reconnects) must not kill polling for
 +            # the rest of the process lifetime.
 +            await asyncio.sleep(10)
+ 
+ 
+ # Create tydom client
 diff --git a/tests/test_tydom_client.py b/tests/test_tydom_client.py
+index 720e42d..c7208cb 100644
 --- a/tests/test_tydom_client.py
 +++ b/tests/test_tydom_client.py
-@@ -1,4 +1,5 @@
+@@ -1,3 +1,4 @@
 +import asyncio
  import re
  
  import pytest
- from tydom.TydomClient import TydomClient
-@@ -113,4 +113,86 @@
- # A local hub closes an idle websocket after 60 s; a remote one does not.
+@@ -114,3 +115,85 @@ def test_build_digest_headers_rejects_an_unknown_algorithm():
  def test_keepalive_is_enabled_for_local_connections_only():
      assert _client().keepalive_interval == 30
      assert _client("mediation.tydom.com").keepalive_interval is None
@@ -294,3 +132,208 @@ diff --git a/tests/test_tydom_client.py b/tests/test_tydom_client.py
 +        asyncio.run(
 +            client._send_bytes(b"GET /ping HTTP/1.1\r\n\r\n", reconnect_timeout=0.05)
 +        )
+diff --git a/tydom/TydomClient.py b/tydom/TydomClient.py
+index f497111..82bab08 100644
+--- a/tydom/TydomClient.py
++++ b/tydom/TydomClient.py
+@@ -86,6 +86,14 @@ class TydomClient:
+         self.keepalive_interval = None
+         self.keepalive_task = None
+ 
++        # Set when the websocket is up, cleared on disconnect. A sender
++        # whose send failed waits on it while listen_tydom() reconnects
++        # (it owns the reconnect loop), then retries the command once.
++        self._connected_event = asyncio.Event()
++        # Serialise raw sends so frames from concurrent tasks cannot
++        # interleave on the same websocket.
++        self._send_lock = asyncio.Lock()
++
+         # Set Host, ssl context and prefix for remote or local connection
+         if self.host == MEDIATION_URL:
+             logger.info("Configure remote mode (%s)", self.host)
+@@ -220,10 +228,12 @@ class TydomClient:
+             )
+             logger.info("Connected to tydom")
+             self.health_state.update_tydom_status(True)
++            self._connected_event.set()
+             self.start_keepalive()
+             return self.connection
+         except Exception as e:
+             logger.error("Exception when trying to connect with websocket (%s)", e)
++            self._connected_event.clear()
+             if websocket_headers:
+                 # A hub that dislikes the credentials does not answer 401 a
+                 # second time: it drops the connection, and the websocket
+@@ -239,9 +249,17 @@ class TydomClient:
+ 
+     async def disconnect(self):
+         self.stop_keepalive()
+-        if self.connection is not None:
++        self._connected_event.clear()
++        # Swap the connection out first: a concurrent disconnect() must
++        # not close a fresh connection, and senders must not write to a
++        # closing one.
++        connection, self.connection = self.connection, None
++        if connection is not None:
+             logger.info("Disconnecting")
+-            await self.connection.close()
++            try:
++                await connection.close()
++            except Exception as e:
++                logger.debug("Error while closing Tydom connection (%s)", e)
+             self.health_state.update_tydom_status(False)
+             logger.info("Disconnected")
+ 
+@@ -320,20 +338,32 @@ class TydomClient:
+ 
+     def stop_keepalive(self):
+         if self.keepalive_task is not None:
+-            self.keepalive_task.cancel()
++            # Never cancel the running task from inside itself (the
++            # keepalive task calls disconnect() when its ping fails).
++            if self.keepalive_task is not asyncio.current_task():
++                self.keepalive_task.cancel()
+             self.keepalive_task = None
+ 
+     async def keepalive_loop(self):
+         """Send an application ping often enough to hold the session open."""
+         while True:
+             await asyncio.sleep(self.keepalive_interval)
++            if self.keepalive_task is not asyncio.current_task():
++                # Superseded by a fresh keep-alive (reconnect) or stopped.
++                return
+             if self.connection is None:
+                 return
+             try:
+                 await self.ping()
+             except Exception as e:
+-                # listen_tydom() sees the closed connection and reconnects.
+-                logger.debug("Keep-alive ping failed (%s)", e)
++                # The ping is the only liveness probe: if it fails, the
++                # websocket is dead even though listen_tydom() is still
++                # blocked in recv(). Log it loudly (debug hid six hours
++                # of failures) and close the connection so listen_tydom()
++                # sees the closure and reconnects; the next connect()
++                # starts a fresh keep-alive loop.
++                logger.error("Keep-alive ping failed (%s); reconnecting", e)
++                await self.disconnect()
+                 return
+ 
+     async def notify_alive(self, msg="OK"):
+@@ -342,6 +372,48 @@ class TydomClient:
+     def add_poll_device_url(self, url):
+         self.poll_device_urls.append(url)
+ 
++    async def _send_once(self, a_bytes):
++        """One raw send on the current websocket (raises on failure)."""
++        connection = self.connection
++        if connection is None:
++            raise ConnectionError("no connection to Tydom")
++        async with self._send_lock:
++            await connection.send(a_bytes)
++
++    async def _send_bytes(self, a_bytes, description="message", reconnect_timeout=30):
++        """Send bytes, reconnecting once if the websocket is dead.
++
++        On a send failure the connection is closed, which wakes
++        listen_tydom() (it owns the reconnect loop) so it reconnects;
++        the send is then retried once on the fresh connection. If the
++        retry fails, or no reconnect happens within reconnect_timeout,
++        the error is raised again so the failure stays visible instead
++        of being lost in a fire-and-forget task.
++        """
++        try:
++            await self._send_once(a_bytes)
++            return
++        except (websockets.ConnectionClosed, EOFError, OSError) as e:
++            logger.error("Send to Tydom failed (%s); reconnecting", e)
++        try:
++            await self.disconnect()
++        except Exception as e:
++            logger.debug("Disconnect after failed send (%s)", e)
++        try:
++            await asyncio.wait_for(
++                self._connected_event.wait(), timeout=reconnect_timeout
++            )
++        except asyncio.TimeoutError:
++            logger.error(
++                "Timed out waiting for Tydom reconnect; %s lost", description
++            )
++            raise ConnectionError("Tydom reconnect timed out")
++        try:
++            await self._send_once(a_bytes)
++        except (websockets.ConnectionClosed, EOFError, OSError) as e:
++            logger.error("Send to Tydom failed again after reconnect (%s)", e)
++            raise
++
+     # Send Generic  message
+     async def send_message(self, method, msg):
+         str = (
+@@ -358,12 +430,7 @@ class TydomClient:
+             msg if "pwd" not in msg else "***",
+         )
+ 
+-        if self.connection is not None:
+-            await self.connection.send(a_bytes)
+-        else:
+-            logger.warning(
+-                "Cannot send message to Tydom because no connection has been established yet"
+-            )
++        await self._send_bytes(a_bytes, description=method)
+ 
+     # Give order (name + value) to endpoint
+     async def put_devices_data(self, device_id, endpoint_id, name, value):
+@@ -381,7 +448,7 @@ class TydomClient:
+         )
+         a_bytes = bytes(str_request, "ascii")
+         logger.debug("Sending message to tydom (%s %s)", "PUT devices data", body)
+-        await self.connection.send(a_bytes)
++        await self._send_bytes(a_bytes, description="PUT devices data")
+         return 0
+ 
+     async def put_areas_data(self, area_id, data):
+@@ -399,7 +466,7 @@ class TydomClient:
+         )
+         a_bytes = bytes(str_request, "ascii")
+         logger.debug("Sending message to tydom (%s %s)", "PUT areas data", body)
+-        await self.connection.send(a_bytes)
++        await self._send_bytes(a_bytes, description="PUT areas data")
+         return 0
+ 
+     async def put_home_hvac_mode(self, mode):
+@@ -421,7 +488,7 @@ class TydomClient:
+         )
+         a_bytes = bytes(str_request, "ascii")
+         logger.debug("Sending message to tydom (%s %s)", "PUT home hvac data", body)
+-        await self.connection.send(a_bytes)
++        await self._send_bytes(a_bytes, description="PUT home hvac data")
+         return 0
+ 
+     async def put_alarm_cdata(self, device_id, alarm_id=None, value=None, zone_id=None):
+@@ -481,7 +548,7 @@ class TydomClient:
+             logger.debug("Sending message to tydom (%s %s) PUT cdata", body)
+ 
+             try:
+-                await self.connection.send(a_bytes)
++                await self._send_bytes(a_bytes, description="PUT alarm cdata")
+                 return 0
+             except BaseException:
+                 logger.error("put_alarm_cdata ERROR !", exc_info=True)
+@@ -574,7 +641,7 @@ class TydomClient:
+             + f"GET /devices/{device_id}/endpoints/{device_id}/data HTTP/1.1\r\nContent-Length: 0\r\nContent-Type: application/json; charset=UTF-8\r\nTransac-Id: 0\r\n\r\n"
+         )
+         a_bytes = bytes(str_request, "ascii")
+-        await self.connection.send(a_bytes)
++        await self._send_bytes(a_bytes, description="GET device data")
+ 
+     async def get_area_data(self, id):
+         device_id = str(id)
+@@ -583,7 +650,7 @@ class TydomClient:
+             + f"GET /areas/{device_id}/data HTTP/1.1\r\nContent-Length: 0\r\nContent-Type: application/json; charset=UTF-8\r\nTransac-Id: 0\r\n\r\n"
+         )
+         a_bytes = bytes(str_request, "ascii")
+-        await self.connection.send(a_bytes)
++        await self._send_bytes(a_bytes, description="GET area data")
+ 
+     async def get_poll_device_data(self, url):
+         logger.debug("get_poll_device_data : %s", url)
