@@ -73,7 +73,7 @@ diff --git a/tydom/TydomClient.py b/tydom/TydomClient.py
 +                logger.error("Keep-alive ping failed (%s); reconnecting", e)
 +                await self.disconnect()
                  return
-@@ -345,2 +375,42 @@
+@@ -345,2 +375,44 @@
      # Send Generic  message
      async def send_message(self, method, msg):
 +    async def _send_once(self, a_bytes):
@@ -118,7 +118,7 @@ diff --git a/tydom/TydomClient.py b/tydom/TydomClient.py
 +            logger.error("Send to Tydom failed again after reconnect (%s)", e)
 +            raise
 +
-@@ -354,16 +424,11 @@
+@@ -354,16 +426,11 @@
          a_bytes = bytes(str, "ascii")
          logger.debug(
              "Sending message to tydom (%s %s)",
@@ -136,22 +136,22 @@ diff --git a/tydom/TydomClient.py b/tydom/TydomClient.py
  
      # Give order (name + value) to endpoint
      async def put_devices_data(self, device_id, endpoint_id, name, value):
-@@ -383,3 +448,3 @@
+@@ -383,3 +450,3 @@
          logger.debug("Sending message to tydom (%s %s)", "PUT devices data", body)
 -        await self.connection.send(a_bytes)
 +        await self._send_bytes(a_bytes, description="PUT devices data")
          return 0
-@@ -401,3 +466,3 @@
+@@ -401,3 +468,3 @@
          logger.debug("Sending message to tydom (%s %s)", "PUT areas data", body)
 -        await self.connection.send(a_bytes)
 +        await self._send_bytes(a_bytes, description="PUT areas data")
          return 0
-@@ -423,3 +488,3 @@
+@@ -423,3 +490,3 @@
          logger.debug("Sending message to tydom (%s %s)", "PUT home hvac data", body)
 -        await self.connection.send(a_bytes)
 +        await self._send_bytes(a_bytes, description="PUT home hvac data")
          return 0
-@@ -483,6 +548,6 @@
+@@ -483,6 +550,6 @@
              try:
 -                await self.connection.send(a_bytes)
 +                await self._send_bytes(a_bytes, description="PUT alarm cdata")
@@ -159,13 +159,13 @@ diff --git a/tydom/TydomClient.py b/tydom/TydomClient.py
              except BaseException:
                  logger.error("put_alarm_cdata ERROR !", exc_info=True)
                  logger.error(a_bytes)
-@@ -576,4 +641,4 @@
+@@ -576,4 +643,4 @@
          a_bytes = bytes(str_request, "ascii")
 -        await self.connection.send(a_bytes)
 +        await self._send_bytes(a_bytes, description="GET device data")
  
      async def get_area_data(self, id):
-@@ -585,4 +650,4 @@
+@@ -585,4 +652,4 @@
          a_bytes = bytes(str_request, "ascii")
 -        await self.connection.send(a_bytes)
 +        await self._send_bytes(a_bytes, description="GET area data")
@@ -194,7 +194,7 @@ diff --git a/main.py b/main.py
  
  
  async def poll_device_tydom():
-@@ -105,3 +114,7 @@
+@@ -105,3 +114,6 @@
          except Exception as e:
 +            # Do not exit the loop: a transient failure (e.g. a dead
 +            # websocket while it reconnects) must not kill polling for
