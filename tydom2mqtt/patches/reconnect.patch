@@ -255,8 +255,11 @@ diff --git a/tests/test_tydom_client.py b/tests/test_tydom_client.py
  import pytest
 @@ -194,7 +194,89 @@
  # A local hub closes an idle websocket after 60 s; a remote one does not.
+ 
  def test_keepalive_is_enabled_for_local_connections_only():
+ 
      assert _client().keepalive_interval == 30
+ 
      assert _client("mediation.tydom.com").keepalive_interval is None
 +
 +
